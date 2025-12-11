@@ -1,6 +1,6 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type NodeProps, type Node, useReactFlow } from "@xyflow/react";
-import { type Editor } from "@tiptap/react";
+import { Sparkles, X } from "lucide-react";
 
 import NodeInteractionOverlay from "./NodeInteractionOverlay";
 import { type DrawableNode } from "./DrawableNode";
@@ -27,6 +27,9 @@ import {
 import { useTextNodeSizing } from "./useTextNodeSizing";
 import { useCanvasUndoRedo } from "../undo";
 import { Z } from "./nodesZindex";
+import { useCanvasData } from "../CanvasDataContext";
+import { createDefaultEditableEdgeData } from "../edges/EditableEdge";
+import type { AiNodeData } from "./AINode";
 
 /** Data structure for sticky notes with color theming and font sizing */
 export type StickyNoteShape =
@@ -41,6 +44,10 @@ export type StickyNoteData = {
   color?: ColorStyle;
   fontSize?: FontSizeSetting;
   shape?: StickyNoteShape;
+  /** ID of the associated AI node for deep dive mode */
+  deepDiveNodeId?: string;
+  /** Whether deep dive mode is currently active (AI node visible) */
+  isDeepDiveActive?: boolean;
 };
 
 export type StickyNoteNodeType = Node<StickyNoteData, "sticky-note">;
@@ -156,10 +163,21 @@ export const stickyNoteDrawable: DrawableNode<StickyNoteNodeType> = {
  * - Auto-scales font size to fit content within the note bounds.
  * - Includes color picker in toolbar for quick theme changes.
  */
+/** AI Node dimensions for deep dive */
+const AI_NODE_WIDTH = 520;
+const AI_NODE_HEIGHT = 580;
+const DEEP_DIVE_GAP = 80;
+/** Z-index boost for deep dive mode to appear above the overlay */
+const DEEP_DIVE_Z_INDEX = 500;
+
 const StickyNoteNode = memo(
-  ({ id, data, selected }: NodeProps<StickyNoteNodeType>) => {
+  ({ id, data, selected, width: nodeWidth }: NodeProps<StickyNoteNodeType>) => {
     const { setNodes } = useReactFlow();
+    const { setNodes: setCanvasNodes, setEdges, getNodes, getEdges } = useCanvasData();
     const { handleStartEditing, handleFocus } = useEditorFocusAtClick();
+    
+    // Hover state for showing deep dive button
+    const [isHovered, setIsHovered] = useState(false);
 
     const handleFontSizeChange = useCallback(
       (newSize: number, previousSize: number) => {
@@ -401,6 +419,190 @@ const StickyNoteNode = memo(
       [performAction, updateNodeData],
     );
 
+    /**
+     * Handles the deep dive button click.
+     * - First click: Creates a new AI node to the right and connects it
+     * - Subsequent clicks: Toggles visibility of the entire connected chain
+     */
+    const handleDeepDiveToggle = useCallback(
+      (e: React.MouseEvent) => {
+        e.stopPropagation();
+        e.preventDefault();
+
+        const currentNode = getNodes().find((n) => n.id === id);
+        if (!currentNode) return;
+
+        const existingDeepDiveId = data.deepDiveNodeId;
+        const isCurrentlyActive = data.isDeepDiveActive ?? false;
+
+        if (existingDeepDiveId) {
+          // Toggle visibility of entire deep dive chain
+          const newActiveState = !isCurrentlyActive;
+          
+          // Find all nodes connected in the deep dive chain (traverse edges)
+          const allEdges = getEdges();
+          const deepDiveNodeIds = new Set<string>();
+          const deepDiveEdgeIds = new Set<string>();
+          
+          // Include the sticky note itself in the "focused" set
+          deepDiveNodeIds.add(id);
+          
+          // BFS to find all connected nodes starting from the root deep dive node
+          const queue = [existingDeepDiveId];
+          while (queue.length > 0) {
+            const currentId = queue.shift()!;
+            if (deepDiveNodeIds.has(currentId)) continue;
+            deepDiveNodeIds.add(currentId);
+            
+            // Find all edges where this node is the source (outgoing connections)
+            for (const edge of allEdges) {
+              if (edge.source === currentId) {
+                deepDiveEdgeIds.add(edge.id);
+                if (!deepDiveNodeIds.has(edge.target)) {
+                  queue.push(edge.target);
+                }
+              }
+            }
+          }
+          
+          // Also add the edge from sticky note to first deep dive node
+          for (const edge of allEdges) {
+            if (edge.source === id && edge.target === existingDeepDiveId) {
+              deepDiveEdgeIds.add(edge.id);
+            }
+          }
+          
+          setCanvasNodes((nodes) =>
+            nodes.map((n) => {
+              // This sticky note - update active state
+              if (n.id === id) {
+                return {
+                  ...n,
+                  zIndex: newActiveState ? DEEP_DIVE_Z_INDEX : Z.CONTENT_BASE,
+                  style: {
+                    ...n.style,
+                    opacity: 1,
+                  },
+                  data: {
+                    ...n.data,
+                    isDeepDiveActive: newActiveState,
+                  },
+                };
+              }
+              // Nodes in the deep dive chain - show/hide and keep full opacity
+              if (deepDiveNodeIds.has(n.id)) {
+                return {
+                  ...n,
+                  hidden: !newActiveState,
+                  zIndex: newActiveState ? DEEP_DIVE_Z_INDEX : Z.CONTENT_BASE,
+                  style: {
+                    ...n.style,
+                    opacity: 1,
+                  },
+                };
+              }
+              // All other nodes - dim when deep dive is active
+              return {
+                ...n,
+                style: {
+                  ...n.style,
+                  opacity: newActiveState ? 0.3 : 1,
+                },
+              };
+            }),
+          );
+
+          // Also show/hide connected edges and dim others
+          setEdges((edges) =>
+            edges.map((e) => {
+              if (deepDiveEdgeIds.has(e.id)) {
+                return { ...e, hidden: !newActiveState, style: { ...e.style, opacity: 1 } };
+              }
+              // Dim other edges
+              return { ...e, style: { ...e.style, opacity: newActiveState ? 0.3 : 1 } };
+            }),
+          );
+        } else {
+          // Create new AI node for deep dive
+          const newNodeId = crypto.randomUUID();
+          const stickyWidth = nodeWidth ?? DEFAULT_NOTE_SIZE;
+
+          const newPosition = {
+            x: currentNode.position.x + stickyWidth + DEEP_DIVE_GAP,
+            y: currentNode.position.y,
+          };
+
+          const aiNodeData: AiNodeData = {
+            label: "",
+            model: "deepseek",
+            status: "not-started",
+            result: "",
+            attachments: [],
+          };
+
+          setCanvasNodes((nodes) => [
+            ...nodes.map((n) => {
+              if (n.id === id) {
+                // This sticky note - activate deep dive and keep full opacity
+                return {
+                  ...n,
+                  zIndex: DEEP_DIVE_Z_INDEX,
+                  style: {
+                    ...n.style,
+                    opacity: 1,
+                  },
+                  data: {
+                    ...n.data,
+                    deepDiveNodeId: newNodeId,
+                    isDeepDiveActive: true,
+                  },
+                };
+              }
+              // All other nodes - dim them
+              return { 
+                ...n, 
+                selected: false,
+                style: {
+                  ...n.style,
+                  opacity: 0.3,
+                },
+              };
+            }),
+            {
+              id: newNodeId,
+              type: "ai-node",
+              position: newPosition,
+              data: aiNodeData,
+              width: AI_NODE_WIDTH,
+              height: AI_NODE_HEIGHT,
+              style: { width: AI_NODE_WIDTH, height: AI_NODE_HEIGHT, opacity: 1 },
+              selected: true,
+              zIndex: DEEP_DIVE_Z_INDEX,
+            },
+          ]);
+
+          // Create edge connecting sticky note to AI node, dim other edges
+          setEdges((prevEdges) => [
+            ...prevEdges.map((e) => ({
+              ...e,
+              style: { ...e.style, opacity: 0.3 },
+            })),
+            {
+              id: crypto.randomUUID(),
+              source: id,
+              sourceHandle: "right-source",
+              target: newNodeId,
+              targetHandle: "left-target",
+              type: "editable",
+              data: { ...createDefaultEditableEdgeData(), targetMarker: "arrow" },
+              style: { opacity: 1 },
+            },
+          ]);
+        }
+      },
+      [id, data.deepDiveNodeId, data.isDeepDiveActive, data.label, nodeWidth, getNodes, getEdges, setCanvasNodes, setEdges],
+    );
+
     // Extend default formatting tools (bold, italic, etc.) with color picker
     const toolbarItems = useMemo<ToolbarItem[]>(
       () => [
@@ -480,6 +682,9 @@ const StickyNoteNode = memo(
       }
     }, [shape]);
 
+    const hasDeepDive = !!data.deepDiveNodeId;
+    const isDeepDiveActive = data.isDeepDiveActive ?? false;
+
     return (
       <NodeInteractionOverlay
         nodeId={id}
@@ -498,8 +703,47 @@ const StickyNoteNode = memo(
           onClick={handleClickToEdit}
           onDoubleClick={handleDoubleClick}
           onBlur={handleBlur}
+          onMouseEnter={() => setIsHovered(true)}
+          onMouseLeave={() => setIsHovered(false)}
           role="presentation"
         >
+          {/* Deep Dive Button - appears on hover */}
+          {(isHovered || isDeepDiveActive) && !isTyping && (
+            <button
+              type="button"
+              onClick={handleDeepDiveToggle}
+              onMouseDown={(e) => e.stopPropagation()}
+              className={cn(
+                "absolute -top-3 -right-3 z-50 flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-full shadow-lg transition-all duration-200 nodrag",
+                isDeepDiveActive
+                  ? "bg-fuchsia-500 text-white hover:bg-fuchsia-600"
+                  : "bg-gradient-to-r from-sky-500 to-fuchsia-500 text-white hover:from-sky-400 hover:to-fuchsia-400"
+              )}
+              title={isDeepDiveActive ? "Exit Deep Dive" : "AI Deep Dive"}
+            >
+              {isDeepDiveActive ? (
+                <>
+                  <X className="h-3 w-3" />
+                  <span>Exit</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-3 w-3" />
+                  <span>Deep Dive</span>
+                </>
+              )}
+            </button>
+          )}
+
+          {/* Active deep dive indicator glow */}
+          {isDeepDiveActive && (
+            <div className="absolute inset-0 rounded-lg ring-2 ring-fuchsia-400/50 ring-offset-2 ring-offset-transparent pointer-events-none animate-pulse" />
+          )}
+
+          {/* Small indicator dot when deep dive exists but is hidden */}
+          {hasDeepDive && !isDeepDiveActive && !isHovered && (
+            <div className="absolute -top-1 -right-1 h-2.5 w-2.5 rounded-full bg-fuchsia-400 border border-white shadow-sm" />
+          )}
           <div
             className={cn(
               "absolute inset-0 border shadow transition-colors",
